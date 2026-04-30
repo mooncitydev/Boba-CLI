@@ -13,6 +13,8 @@ import (
 	"github.com/zalando/go-keyring"
 )
 
+const fallbackSecretsFile = ".boba-secrets-fallback.json"
+
 const (
 	KeychainService      = "boba-cli"
 	KeychainSecret       = "agent-secret"
@@ -38,12 +40,65 @@ var envVarMap = map[string]string{
 var keyringOK = sync.OnceValue(func() bool {
 	const probe = "boba-cli-keyring-probe"
 	if err := keyring.Set(KeychainService, probe, "ok"); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: system keyring unavailable, falling back to environment variables (BOBA_AGENT_SECRET, BOBA_ACCESS_TOKEN, etc.)")
+		fmt.Fprintln(os.Stderr, "warning: system keyring unavailable; secrets are stored in a local file next to config or via BOBA_AGENT_SECRET, BOBA_ACCESS_TOKEN, etc.")
 		return false
 	}
 	_ = keyring.Delete(KeychainService, probe)
 	return true
 })
+
+var fallbackSecretsMu sync.Mutex
+
+func fallbackSecretsPath() string {
+	return filepath.Join(filepath.Dir(configPath), fallbackSecretsFile)
+}
+
+func readFallbackSecrets() (map[string]string, error) {
+	path := fallbackSecretsPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]string{}, nil
+		}
+		return nil, err
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return map[string]string{}, nil
+	}
+	return m, nil
+}
+
+func writeFallbackSecrets(m map[string]string) error {
+	path := fallbackSecretsPath()
+	if len(m) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	_ = os.Remove(path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
 
 func secureGet(account string) (string, error) {
 	if keyringOK() {
@@ -56,21 +111,44 @@ func secureGet(account string) (string, error) {
 			return val, nil
 		}
 	}
-	return "", fmt.Errorf("%s not found in keyring or environment", account)
+	fallbackSecretsMu.Lock()
+	m, err := readFallbackSecrets()
+	fallbackSecretsMu.Unlock()
+	if err != nil {
+		return "", fmt.Errorf("%s: read fallback secret store: %w", account, err)
+	}
+	if val, ok := m[account]; ok && val != "" {
+		return val, nil
+	}
+	return "", fmt.Errorf("%s not found in keyring, environment, or fallback store", account)
 }
 
 func secureSet(account, value string) error {
 	if keyringOK() {
 		return keyring.Set(KeychainService, account, value)
 	}
-	// No keyring available — user manages secrets via env vars.
-	return nil
+	fallbackSecretsMu.Lock()
+	defer fallbackSecretsMu.Unlock()
+	m, err := readFallbackSecrets()
+	if err != nil {
+		return fmt.Errorf("secret fallback store: %w", err)
+	}
+	m[account] = value
+	return writeFallbackSecrets(m)
 }
 
 func secureDelete(account string) {
 	if keyringOK() {
 		_ = keyring.Delete(KeychainService, account)
 	}
+	fallbackSecretsMu.Lock()
+	defer fallbackSecretsMu.Unlock()
+	m, err := readFallbackSecrets()
+	if err != nil {
+		return
+	}
+	delete(m, account)
+	_ = writeFallbackSecrets(m)
 }
 
 var AllowedHosts = []string{

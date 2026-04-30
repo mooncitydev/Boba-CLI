@@ -214,24 +214,36 @@ func (s *ProxyServer) handleCall(w http.ResponseWriter, r *http.Request) {
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 		logger.Debug("received auth error from upstream, re-authenticating", "status", statusCode)
 		newTokens, authErr := auth.Authenticate()
-		if authErr == nil {
-			tokens = newTokens
-			AutoFillParams(toolName, args, tokens)
-			respBody, statusCode, err = s.doMCPCall(toolName, args, tokens)
-			if err != nil {
-				duration := time.Since(start)
-				errMsg := fmt.Sprintf("upstream request failed after retry: %v", err)
-				s.sendLog(LogEntry{
-					Tool:     toolName,
-					Status:   "error",
-					Duration: duration,
-					Error:    errMsg,
-				})
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadGateway)
-				json.NewEncoder(w).Encode(map[string]string{"error": errMsg})
-				return
-			}
+		if authErr != nil {
+			duration := time.Since(start)
+			errMsg := fmt.Sprintf("re-authentication failed: %v", authErr)
+			s.sendLog(LogEntry{
+				Tool:     toolName,
+				Status:   "error",
+				Duration: duration,
+				Error:    errMsg,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": errMsg})
+			return
+		}
+		tokens = newTokens
+		AutoFillParams(toolName, args, tokens)
+		respBody, statusCode, err = s.doMCPCall(toolName, args, tokens)
+		if err != nil {
+			duration := time.Since(start)
+			errMsg := fmt.Sprintf("upstream request failed after retry: %v", err)
+			s.sendLog(LogEntry{
+				Tool:     toolName,
+				Status:   "error",
+				Duration: duration,
+				Error:    errMsg,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]string{"error": errMsg})
+			return
 		}
 	}
 
